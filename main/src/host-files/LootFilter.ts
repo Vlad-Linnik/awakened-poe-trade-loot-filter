@@ -80,6 +80,8 @@ export function addLootFilterRoutes (
   const backupsPath = path.join(aptData, 'filter-backups')
   const rulesPath = path.join(aptData, 'loot-filter-rules.json')
   const statePath = path.join(aptData, 'loot-filter-state.json')
+  // the last actions of the editor, for undo
+  const historyPath = path.join(aptData, 'loot-filter-history.json')
   let logFromProcess: string | null = null
 
   // `/itemfilter` doesn't update production_Config.ini right away, so remember what we switched to.
@@ -231,21 +233,24 @@ export function addLootFilterRoutes (
     return null
   }
 
-  async function loadRules () {
+  async function loadJson (file: string) {
     try {
-      return JSON.parse(await fs.readFile(rulesPath, 'utf-8')) as unknown
+      return JSON.parse(await fs.readFile(file, 'utf-8')) as unknown
     } catch {
       return {}
     }
   }
 
-  async function saveRules (rules: unknown) {
+  async function saveJson (file: string, data: unknown) {
     await fs.mkdir(aptData, { recursive: true })
-    const tmp = `${rulesPath}.tmp`
-    await fs.writeFile(tmp, JSON.stringify(rules, null, 2), 'utf-8')
-    await fs.rename(tmp, rulesPath)
+    const tmp = `${file}.tmp`
+    await fs.writeFile(tmp, JSON.stringify(data, null, 2), 'utf-8')
+    await fs.rename(tmp, file)
     return {}
   }
+
+  const loadRules = () => loadJson(rulesPath)
+  const saveRules = (rules: unknown) => saveJson(rulesPath, rules)
 
   async function saveFilter (body: { path: string, contents: string, expectedMtime?: number }) {
     const configFile = await findGameConfigFile()
@@ -384,6 +389,12 @@ export function addLootFilterRoutes (
     } else if (req.method === 'POST' && url.pathname === '/loot-filter/rules') {
       readJson(req)
         .then(body => respond(res, () => saveRules(body)))
+        .catch(e => respond(res, () => Promise.reject(e)))
+    } else if (req.method === 'GET' && url.pathname === '/loot-filter/history') {
+      respond(res, () => loadJson(historyPath))
+    } else if (req.method === 'POST' && url.pathname === '/loot-filter/history') {
+      readJson(req)
+        .then(body => respond(res, () => saveJson(historyPath, body)))
         .catch(e => respond(res, () => Promise.reject(e)))
     } else if (req.method === 'POST' && url.pathname === '/loot-filter/export-changes') {
       // list of the user's changes: saved to Downloads and opened in the default text editor

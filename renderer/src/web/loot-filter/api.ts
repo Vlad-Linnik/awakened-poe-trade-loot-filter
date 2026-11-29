@@ -68,6 +68,18 @@ export function saveRules (rules: unknown) {
   })
 }
 
+export function loadHistory () {
+  return call<unknown>('/loot-filter/history')
+}
+
+export function saveHistory (history: unknown) {
+  return call<unknown>('/loot-filter/history', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(history)
+  })
+}
+
 // audio files in the filter folder (for CustomAlertSound)
 export function listSounds () {
   return call<string[]>('/loot-filter/sounds')

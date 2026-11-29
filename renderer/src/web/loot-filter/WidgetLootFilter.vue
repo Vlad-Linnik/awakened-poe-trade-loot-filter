@@ -276,6 +276,25 @@
             </div>
           </details>
 
+          <!-- the last actions, any of them can be undone -->
+          <details v-if="history.length" class="text-sm" @toggle="historyOpen = ($event.target as HTMLDetailsElement).open">
+            <summary class="cursor-pointer text-gray-400">{{ t(':history', [history.length]) }}</summary>
+            <div v-if="historyOpen" class="flex flex-col gap-1 mt-1">
+              <div class="text-xs text-gray-500">{{ t(':history_hint', [HISTORY_LIMIT]) }}</div>
+              <div v-for="{ entry: h, index } of historyShown" :key="h.id"
+                class="bg-gray-900 rounded px-2 py-1 flex items-center gap-2" :title="historyTitle(h)">
+                <span class="text-xs text-gray-500 w-5 text-right">{{ index + 1 }}</span>
+                <span class="flex-1 min-w-0 truncate">
+                  {{ h.message }}<span v-if="h.labels.length" class="text-gray-400"> — {{ h.labels.slice(0, 3).join(', ') }}<template v-if="h.labels.length > 3"> {{ t(':history_more', [h.labels.length - 3]) }}</template></span>
+                </span>
+                <span class="text-xs text-gray-500 whitespace-nowrap">{{ formatTime(h.time) }}</span>
+                <button class="text-xs text-gray-400 hover:text-yellow-300 whitespace-nowrap" :disabled="busy"
+                  :title="index === history.length - 1 ? t(':undo') : t(':history_revert_hint', [history.length - index])"
+                  @click="revertTo(index)"><i class="fas fa-undo"></i></button>
+              </div>
+            </div>
+          </details>
+
           <!-- status / undo / update -->
           <div v-if="status" class="text-sm text-green-400">{{ status }}</div>
           <div class="flex gap-2 text-sm flex-wrap">
@@ -375,6 +394,7 @@ import {
   buildCopy, copyName, copySourceVersion, applyPatch, withMove, splitAdded, isEmptyPatch, removedItems, withoutRemoved,
   type EditsStore, type FilterEdits, type FilterSource, type TierPatch, type BlockSelector
 } from './edits'
+import { normalizeHistory, withEntry, withoutFrom, changedLabels, HISTORY_LIMIT, type HistoryStore, type HistoryEntry } from './history'
 import { describeChanges, searchChanges, renderReport, reportFileName, formatTime, badge, type ChangeEntry } from './changes-report'
 import { canBeUnique } from './base-search'
 import { iconForBlock, safeIcon } from './fb'
@@ -407,7 +427,8 @@ const updating = ref(false)
 const error = ref<string | null>(null)
 const status = ref<string | null>(null)
 const assumed = ref(new Set<number>())
-const history = shallowRef<FilterEdits[]>([])
+// last actions of every filter, kept between launches
+const historyStore = shallowRef<HistoryStore>({})
 // open editor of a decorator ('d') or related ('r') tier; found by selector,
 // so it stays open after the filter is rewritten
 const editing = shallowRef<{ kind: 'd' | 'r', selector: BlockSelector } | null>(null)
@@ -433,7 +454,6 @@ MainProcess.onEvent('MAIN->CLIENT::item-text', (e) => {
   relatedShowAll.value = false
   item.value = res.value
   assumed.value = new Set()
-  history.value = []
   editing.value = null
   status.value = null
   pendingCommand.value = null
@@ -447,7 +467,6 @@ MainProcess.onEvent('MAIN->CLIENT::widget-action', (e) => {
   browseFocus.value = null
   item.value = null
   assumed.value = new Set()
-  history.value = []
   editing.value = null
   status.value = null
   pendingCommand.value = null
@@ -464,12 +483,14 @@ async function load () {
   loading.value = true
   error.value = null
   try {
-    const [data, rules] = await Promise.all([
+    const [data, rules, hist] = await Promise.all([
       api.loadActiveFilter(props.config.filterPath),
-      api.loadRules()
+      api.loadRules(),
+      api.loadHistory().catch(() => ({}))
     ])
     info.value = data
     store.value = normalizeStore(rules)
+    historyStore.value = normalizeHistory(hist)
     parsed.value = parseFilter(data.contents)
   } catch (e) {
     info.value = null
@@ -491,6 +512,7 @@ const source = computed<FilterSource | null>(() => {
 })
 const key = computed(() => source.value ? storeKeyOf(source.value) : null)
 const edits = computed<FilterEdits>(() => (key.value && store.value[key.value]) || emptyEdits())
+const history = computed<HistoryEntry[]>(() => (key.value && historyStore.value[key.value]) || [])
 const editsTotal = computed(() => editsCount(edits.value))
 // without the rules that are disabled by the user
 const editsActive = computed(() => editsTotal.value - edits.value.rules.filter(r => !isActive(r)).length)
@@ -783,7 +805,7 @@ async function commit (newEdits: FilterEdits, message: string, opts?: { noHistor
     // e.g. a rule that is still disabled: there is nothing new for the game
     const isSame = text === (isCopy.value ? i.contents : buildCopy(src, i.source.contents, oldEdits).text)
     if (isSame && !opts?.forceSwitch) {
-      if (!opts?.noHistory) history.value = [...history.value, oldEdits]
+      if (!opts?.noHistory) await remember(oldEdits, newEdits, message)
       status.value = message
       return
     }
@@ -794,7 +816,7 @@ async function commit (newEdits: FilterEdits, message: string, opts?: { noHistor
     if (opts?.keepFilter && !isCopy.value) {
       // the copy isn't used now, but it must not keep the old edits
       if (await fileExists(path)) await api.saveFilter(path, text)
-      if (!opts.noHistory) history.value = [...history.value, oldEdits]
+      if (!opts?.noHistory) await remember(oldEdits, newEdits, message)
       status.value = message
       return
     }
@@ -804,12 +826,29 @@ async function commit (newEdits: FilterEdits, message: string, opts?: { noHistor
 
     info.value = { ...i, kind: 'managed', name, path: res.path, contents: text, mtime: res.mtime }
     parsed.value = parseFilter(text)
-    if (!opts?.noHistory) history.value = [...history.value, oldEdits]
+    if (!opts?.noHistory) await remember(oldEdits, newEdits, message)
     afterWrite(message, command)
   } catch (e) {
     error.value = (e as Error).message
   } finally {
     busy.value = false
+  }
+}
+
+// a failed write of the history must not fail the action itself
+async function remember (before: FilterEdits, after: FilterEdits, message: string) {
+  if (!key.value) return
+  const entry: HistoryEntry = { id: newId(), time: Date.now(), message, labels: changedLabels(before, after), before }
+  const next = withEntry(historyStore.value, key.value, entry)
+  historyStore.value = next
+  await saveHistory(next)
+}
+
+async function saveHistory (next: HistoryStore) {
+  try {
+    await api.saveHistory(next)
+  } catch (e) {
+    console.warn('[loot-filter] history not saved', e)
   }
 }
 
@@ -1180,12 +1219,29 @@ function rebuild (switchToCopy: boolean) {
   return commit(edits.value, t(':done_rebuilt'), { noHistory: true, forceSwitch: switchToCopy })
 }
 
-async function undo () {
-  const prev = history.value[history.value.length - 1]
-  if (!prev) return
-  history.value = history.value.slice(0, -1)
+function undo () {
+  return revertTo(history.value.length - 1)
+}
+
+// undo the action at `index` and every later one
+async function revertTo (index: number) {
+  const entry = history.value[index]
+  if (!entry || !key.value || busy.value) return
+  const count = history.value.length - index
+  const k = key.value
   // on the original filter there is only "remove all" to undo
-  await commit(prev, t(':done_undo'), { noHistory: true, keepFilter: true })
+  await commit(entry.before, count > 1 ? t(':done_undo_many', [count]) : t(':done_undo'), { noHistory: true, keepFilter: true })
+  if (error.value) return
+  const next = withoutFrom(historyStore.value, k, index)
+  historyStore.value = next
+  await saveHistory(next)
+}
+
+const historyOpen = ref(false)
+const historyShown = computed(() => history.value.map((entry, index) => ({ entry, index })).reverse())
+
+function historyTitle (e: HistoryEntry) {
+  return e.labels.length ? e.labels.join('\n') : e.message
 }
 
 // ---- update: download the latest online filter and re-apply edits ----
